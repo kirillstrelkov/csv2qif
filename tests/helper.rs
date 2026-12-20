@@ -49,7 +49,7 @@ pub fn get_data_files(filename: Option<&str>, test_type: &str) -> Vec<PathBuf> {
 }
 
 fn assert_imbalanced_and_counts(
-    trans: &Vec<QifTransaction>,
+    trans: &[QifTransaction],
     expected_nr_imbalanced: usize,
     expected_nr_qifs: usize,
 ) {
@@ -87,7 +87,7 @@ fn assert_imbalanced_and_counts(
     assert_eq!(trans.len(), expected_nr_qifs);
 }
 
-fn assert_descriptions(trans: &Vec<QifTransaction>) {
+fn assert_descriptions(trans: &[QifTransaction]) {
     let regexp = Regex::new(r"\s{2,}").unwrap();
     for tran in trans {
         for char in ['"', '\''] {
@@ -112,7 +112,7 @@ pub fn get_bank_transactions(
     let qif_account_key = config.qif_aliases.get(qif_account_key).unwrap();
     let files = get_data_files(filename, test_type);
 
-    get_qif_trans_from_csv(&files, &config, &format, qif_account_key).unwrap()
+    get_qif_trans_from_csv(&files, &config, format, qif_account_key).unwrap()
 }
 
 pub fn assert_qif_trans(

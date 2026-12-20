@@ -31,7 +31,7 @@ fn test_bank_a() {
 
 #[test]
 fn test_bank_b() {
-    assert_qif_trans(12, 9, Some("bank_b.csv"), "Bank B", "bank_a");
+    assert_qif_trans(12, 9, Some("bank_b.csv"), "Bank B", "bank_b");
 }
 
 #[test]
