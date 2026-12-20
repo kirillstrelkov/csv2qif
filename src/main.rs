@@ -1,5 +1,5 @@
 use anyhow::Result;
-use clap::{command, Parser, ValueEnum};
+use clap::{Parser, ValueEnum};
 use csv2qif::{csv2qif, get_config, Input};
 use log::{debug, info};
 use std::fs;
@@ -64,8 +64,7 @@ fn main() -> Result<()> {
 
     let qif_content = csv2qif(&input, &config, &args.format, &args.account)?;
 
+    fs::write(&args.output, qif_content)?;
     info!("Output was created {}", args.output.display());
-
-    fs::write(args.output, qif_content)?;
     Ok(())
 }

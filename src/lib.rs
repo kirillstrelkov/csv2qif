@@ -39,8 +39,11 @@ pub fn match_description(description: &str, pattern: &DescPattern) -> bool {
 
 fn fix_description(descs: Vec<&str>) -> String {
     let description = descs.join(" ");
-    let description = RE_QUOTES.replace_all(&description, "").into_owned();
-    RE_WRONG_DESC.replace_all(&description, " ").into_owned()
+    let description = RE_QUOTES.replace_all(&description, "");
+    RE_WRONG_DESC
+        .replace_all(&description, " ")
+        .trim()
+        .to_string()
 }
 
 fn map_string_to_regexps(strings: &[String]) -> Vec<DescPattern> {
@@ -48,7 +51,16 @@ fn map_string_to_regexps(strings: &[String]) -> Vec<DescPattern> {
         .iter()
         .map(|s| {
             let pattern = format!("(?i){s}");
-            let re = Regex::new(&pattern).ok();
+            let re = match Regex::new(&pattern) {
+                Ok(r) => Some(r),
+                Err(err) => {
+                    warn!(
+                        "Invalid regex pattern '{}': {}. Falling back to literal substring match.",
+                        s, err
+                    );
+                    None
+                }
+            };
             DescPattern {
                 string: s.to_string(),
                 regex: re,
@@ -184,7 +196,16 @@ impl Transaction {
         let mut amount: f64 = 0.0;
         for amount_key in &format.amount {
             if let Some(&value) = data.get(amount_key.as_str()) {
-                amount = parse_float(value).unwrap_or(0.0);
+                amount = match parse_float(value) {
+                    Some(parsed) => parsed,
+                    None => {
+                        warn!(
+                            "Failed to parse amount '{}' for column '{}'",
+                            value, amount_key
+                        );
+                        0.0
+                    }
+                };
                 break;
             }
         }
@@ -217,7 +238,6 @@ impl Transaction {
             .collect();
 
         let description = fix_description(descs);
-        let account = config.get_account(&description).to_string();
 
         for skip_desc in &config.skip_descriptions {
             if match_description(&description, skip_desc) {
@@ -229,6 +249,8 @@ impl Transaction {
                 return None;
             }
         }
+
+        let account = config.get_account(&description).to_string();
 
         let tran = Transaction {
             date,
@@ -257,10 +279,11 @@ pub struct QifTransaction {
 
 impl fmt::Display for QifTransaction {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let amount = if self.amount == 0.0 { 0.0 } else { self.amount };
         write!(
             f,
-            "!Type:Bank\nD{}\nT{}\nP{}\nL{}\n^",
-            self.date, self.amount, self.description, self.account
+            "!Type:Bank\nD{}\nT{:.2}\nP{}\nL{}\n^",
+            self.date, amount, self.description, self.account
         )
     }
 }
@@ -311,14 +334,42 @@ pub fn get_qif_trans_from_csv(
 }
 
 fn parse_float(text: &str) -> Option<f64> {
-    let mut text = RE_NUMBER.replace_all(text, "").to_string();
+    let cleaned = RE_NUMBER.replace_all(text, "");
+    let seps: Vec<(usize, char)> = cleaned
+        .char_indices()
+        .filter(|&(_, c)| c == ',' || c == '.')
+        .collect();
 
-    if RE_COMMA_DOT.find_iter(&text).count() == 2 {
-        text = RE_COMMA_DOT.replace(&text, "").to_string();
-    }
-    text = RE_COMMA_DOT.replace(&text, ".").to_string();
+    let normalized = match seps.len() {
+        0 => cleaned.into_owned(),
+        1 => RE_COMMA_DOT.replace(&cleaned, ".").into_owned(),
+        _ => {
+            let first_sep = seps[0].1;
+            let all_same = seps.iter().all(|&(_, c)| c == first_sep);
+            let last_sep_idx = seps.last().unwrap().0;
+            let trailing_digits = cleaned[last_sep_idx + 1..].len();
 
-    text.parse().ok()
+            if all_same && trailing_digits == 3 {
+                // All separators are thousands separators (e.g. "1,000,000" or "1.000.000")
+                cleaned.chars().filter(|&c| c != ',' && c != '.').collect()
+            } else {
+                // Keep only the last separator as decimal point (e.g. "1,234,567.89")
+                let mut out = String::with_capacity(cleaned.len());
+                for (i, c) in cleaned.char_indices() {
+                    if c == ',' || c == '.' {
+                        if i == last_sep_idx {
+                            out.push('.');
+                        }
+                    } else {
+                        out.push(c);
+                    }
+                }
+                out
+            }
+        }
+    };
+
+    normalized.parse().ok()
 }
 
 fn get_header_name(header: &str) -> String {
@@ -358,12 +409,10 @@ fn get_qif_trans_from_string_with_delimiter(
     delimiter: u8,
     format: &Format,
     account_from: &str,
-) -> Vec<QifTransaction> {
+) -> Option<Vec<QifTransaction>> {
     let mut rdr = ReaderBuilder::new()
         .delimiter(delimiter)
         .from_reader(context.as_bytes());
-
-    let mut data = vec![];
 
     let raw_headers = match rdr.headers() {
         Ok(h) => h.clone(),
@@ -373,7 +422,7 @@ fn get_qif_trans_from_string_with_delimiter(
                 delimiter,
                 err
             );
-            return vec![];
+            return None;
         }
     };
 
@@ -383,27 +432,125 @@ fn get_qif_trans_from_string_with_delimiter(
             raw_headers.len(),
             delimiter
         );
-        return vec![];
+        return None;
     }
 
     let headers: Vec<String> = raw_headers.iter().map(get_header_name).collect();
 
-    for record in rdr.records().flatten() {
-        let row = headers
+    let find_first_header = |candidates: &[String]| -> Option<usize> {
+        candidates
             .iter()
-            .map(String::as_str)
-            .zip(record.iter())
-            .collect::<HashMap<&str, &str>>();
+            .find_map(|c| headers.iter().position(|h| h == c))
+    };
 
-        if let Some(transaction) = Transaction::from(config, format, &row) {
-            if account_from == transaction.account {
-                warn!("Transaction has the same source and destination account (self-transfer): {transaction:?}");
-            }
-            data.push(transaction);
-        }
+    let date_idx = find_first_header(&format.date);
+    let amount_idx = find_first_header(&format.amount);
+    let desc_indices: Vec<usize> = format
+        .description
+        .iter()
+        .filter_map(|c| headers.iter().position(|h| h == c))
+        .collect();
+    let debit_credit_idx = headers.iter().position(|h| h == "debit_credit");
+
+    if date_idx.is_none() || amount_idx.is_none() || desc_indices.is_empty() {
+        trace!(
+            "CSV headers {:?} did not match required format '{}' columns for delimiter (byte {})",
+            headers,
+            format.name,
+            delimiter
+        );
+        return None;
     }
 
-    data.into_iter().map(|t| QifTransaction::from(&t)).collect()
+    let mut data = vec![];
+
+    for (row_idx, record_result) in rdr.records().enumerate() {
+        let record = match record_result {
+            Ok(r) => r,
+            Err(err) => {
+                warn!("Failed to parse CSV row {}: {}", row_idx + 2, err);
+                continue;
+            }
+        };
+
+        let date = date_idx
+            .and_then(|i| record.get(i))
+            .unwrap_or_default()
+            .to_string();
+
+        let amount_str = amount_idx.and_then(|i| record.get(i)).unwrap_or_default();
+        let amount = match parse_float(amount_str) {
+            Some(parsed) => parsed,
+            None => {
+                if !amount_str.trim().is_empty() {
+                    warn!(
+                        "Failed to parse amount '{}' on CSV row {}",
+                        amount_str,
+                        row_idx + 2
+                    );
+                }
+                0.0
+            }
+        };
+
+        let mut increase = 0.0;
+        let mut decrease = 0.0;
+
+        match debit_credit_idx.and_then(|i| record.get(i)) {
+            Some(value) => {
+                if value == "K" {
+                    increase = amount;
+                } else {
+                    decrease = amount.abs();
+                }
+            }
+            None => {
+                if amount >= 0.0 {
+                    increase = amount;
+                } else {
+                    decrease = amount.abs();
+                }
+            }
+        }
+
+        let descs: Vec<&str> = desc_indices.iter().filter_map(|&i| record.get(i)).collect();
+        let description = fix_description(descs);
+
+        if config
+            .skip_descriptions
+            .iter()
+            .any(|skip_desc| match_description(&description, skip_desc))
+        {
+            trace!("Skipping transaction: '{}'", description);
+            continue;
+        }
+
+        let account = config.get_account(&description).to_string();
+
+        let transaction = Transaction {
+            date,
+            description,
+            account,
+            increase,
+            decrease,
+        };
+
+        if !transaction.is_valid() {
+            warn!(
+                "Failed to process row {}: transaction is invalid (empty date/description or zero amount): {:?}",
+                row_idx + 2,
+                transaction
+            );
+            continue;
+        }
+
+        if account_from == transaction.account {
+            warn!("Transaction has the same source and destination account (self-transfer): {transaction:?}");
+        }
+        data.push(transaction);
+    }
+
+    Some(data.into_iter().map(|t| QifTransaction::from(&t)).collect())
 }
 
 fn get_qif_trans_from_string(
@@ -417,38 +564,45 @@ fn get_qif_trans_from_string(
     }
 
     for delimiter in &format.delimiter {
-        if let Some(delim_byte) = delimiter.as_bytes().first() {
+        if delimiter.is_empty() {
+            bail!(
+                "Format '{}' contains an empty string as a delimiter.",
+                format.name
+            );
+        }
+        if delimiter.len() != 1 || !delimiter.is_ascii() {
+            bail!(
+                "Format '{}' contains invalid delimiter '{}': must be a single ASCII character.",
+                format.name,
+                delimiter
+            );
+        }
+
+        let delim_byte = delimiter.as_bytes()[0];
+        trace!(
+            "Trying delimiter '{}' for format '{}'",
+            delimiter,
+            format.name
+        );
+
+        if let Some(res) = get_qif_trans_from_string_with_delimiter(
+            context,
+            config,
+            delim_byte,
+            format,
+            account_from,
+        ) {
             trace!(
-                "Trying delimiter '{}' for format '{}'",
+                "Successfully parsed {} transactions using delimiter '{}' for format '{}'",
+                res.len(),
                 delimiter,
                 format.name
             );
-            let res = get_qif_trans_from_string_with_delimiter(
-                context,
-                config,
-                *delim_byte,
-                format,
-                account_from,
-            );
-
-            if !res.is_empty() {
-                trace!(
-                    "Successfully parsed {} transactions using delimiter '{}' for format '{}'",
-                    res.len(),
-                    delimiter,
-                    format.name
-                );
-                return Ok(res);
-            } else {
-                trace!(
-                    "Delimiter '{}' for format '{}' yielded 0 transactions",
-                    delimiter,
-                    format.name
-                );
-            }
+            return Ok(res);
         } else {
-            bail!(
-                "Format '{}' contains an empty string as a delimiter.",
+            trace!(
+                "Delimiter '{}' for format '{}' did not match CSV headers",
+                delimiter,
                 format.name
             );
         }
@@ -582,6 +736,22 @@ mod tests {
                 assert_eq!(parse_float("-12345"), expected);
             }
         }
+
+        #[test]
+        fn millions_and_multiple_thousands() {
+            assert_eq!(parse_float("1,234,567.89"), Some(1234567.89));
+            assert_eq!(parse_float("1.234.567,89"), Some(1234567.89));
+            assert_eq!(parse_float("-1,234,567.89"), Some(-1234567.89));
+            assert_eq!(parse_float("-1.234.567,89"), Some(-1234567.89));
+            assert_eq!(parse_float("1,000,000"), Some(1000000.0));
+            assert_eq!(parse_float("1.000.000"), Some(1000000.0));
+        }
+
+        #[test]
+        fn invalid() {
+            assert_eq!(parse_float(""), None);
+            assert_eq!(parse_float("abc"), None);
+        }
     }
 
     mod get_header_name {
@@ -609,6 +779,122 @@ mod tests {
                 fix_description(vec!["'234'", "'abc'", "'34'"]),
                 "234 abc 34"
             );
+        }
+
+        #[test]
+        fn trims_leading_trailing_and_whitespace_only() {
+            assert_eq!(fix_description(vec!["  ;hello;  ", "  "]), "hello");
+            assert_eq!(fix_description(vec!["   ", "\t;,"]), "");
+        }
+    }
+
+    mod bug_fixes {
+        use crate::{csv2qif, Config, Input, QifTransaction};
+
+        fn sample_config() -> Config {
+            serde_json::from_str(
+                r#"{
+                    "formats": [
+                        {
+                            "name": "TestBank",
+                            "delimiter": [";", ","],
+                            "description": ["details"],
+                            "date": ["date"],
+                            "amount": ["amount"]
+                        },
+                        {
+                            "name": "BadDelim",
+                            "delimiter": [";;"],
+                            "description": ["details"],
+                            "date": ["date"],
+                            "amount": ["amount"]
+                        }
+                    ],
+                    "qif_aliases": {
+                        "test": "Assets:Test"
+                    },
+                    "skip_descriptions": ["Opening balance", "[invalid-regex"],
+                    "mappings": [
+                        ["Expenses:Food", ["Grocery"]],
+                        ["Expenses:Literal", ["[unclosed"]]
+                    ]
+                }"#,
+            )
+            .unwrap()
+        }
+
+        #[test]
+        fn qif_formats_amount_with_two_decimals() {
+            let t = QifTransaction {
+                date: "01.01.2026".to_string(),
+                amount: 10.5,
+                description: "Test".to_string(),
+                account: "Expenses:Food".to_string(),
+            };
+            assert!(t.to_string().contains("\nT10.50\n"));
+
+            let whole = QifTransaction {
+                date: "01.01.2026".to_string(),
+                amount: -100.0,
+                description: "Test".to_string(),
+                account: "Expenses:Food".to_string(),
+            };
+            assert!(whole.to_string().contains("\nT-100.00\n"));
+        }
+
+        #[test]
+        fn duplicate_csv_headers_do_not_clobber_first_column() {
+            let config = sample_config();
+            let csv = "Date;Details;Amount;Amount\n01.01.2026;Grocery store;12,50;999,99\n";
+            let qif =
+                csv2qif(&Input::String(csv.to_string()), &config, "TestBank", "test").unwrap();
+            assert!(qif.contains("\nT12.50\n"));
+            assert!(!qif.contains("999.99"));
+        }
+
+        #[test]
+        fn all_skipped_csv_succeeds_with_empty_transactions() {
+            let config = sample_config();
+            let csv = "Date;Details;Amount\n01.01.2026;Opening balance;100,00\n";
+            let qif =
+                csv2qif(&Input::String(csv.to_string()), &config, "TestBank", "test").unwrap();
+            assert_eq!(qif, "!Account\nNAssets:Test\n^\n");
+        }
+
+        #[test]
+        fn invalid_regex_falls_back_to_literal_match() {
+            let config = sample_config();
+            let csv = "Date;Details;Amount\n01.01.2026;Payment [unclosed tag;15,00\n";
+            let qif =
+                csv2qif(&Input::String(csv.to_string()), &config, "TestBank", "test").unwrap();
+            assert!(qif.contains("\nLExpenses:Literal\n"));
+        }
+
+        #[test]
+        fn multi_char_delimiter_returns_error() {
+            let config = sample_config();
+            let csv = "Date;;Details;;Amount\n01.01.2026;;Grocery;;10,00\n";
+            let err =
+                csv2qif(&Input::String(csv.to_string()), &config, "BadDelim", "test").unwrap_err();
+            assert!(err.to_string().contains("invalid delimiter"));
+        }
+
+        #[test]
+        fn whitespace_only_description_is_rejected() {
+            let config = sample_config();
+            let csv = "Date;Details;Amount\n01.01.2026;   ;10,00\n";
+            let qif =
+                csv2qif(&Input::String(csv.to_string()), &config, "TestBank", "test").unwrap();
+            assert_eq!(qif, "!Account\nNAssets:Test\n^\n");
+        }
+
+        #[test]
+        fn millions_amount_in_csv() {
+            let config = sample_config();
+            let csv = "Date;Details;Amount\n01.01.2026;Grocery;1.234.567,89\n";
+            let qif =
+                csv2qif(&Input::String(csv.to_string()), &config, "TestBank", "test").unwrap();
+            assert!(qif.contains("\nT1234567.89\n"));
         }
     }
 }
