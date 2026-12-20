@@ -1,12 +1,13 @@
 use anyhow::{bail, Context, Result};
 use csv::ReaderBuilder;
+use encoding_rs::Encoding;
 use glob::glob;
 use lazy_static::lazy_static;
 use log::{debug, info, trace, warn};
 use rayon::prelude::*;
 use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::Read;
@@ -92,6 +93,10 @@ where
     Ok(new_mappings)
 }
 
+fn default_imbalance_account() -> String {
+    String::from("Imbalance-EUR")
+}
+
 #[derive(Deserialize, Debug)]
 pub struct Config {
     pub formats: Vec<Format>,
@@ -100,6 +105,8 @@ pub struct Config {
     pub skip_descriptions: Vec<DescPattern>,
     #[serde(deserialize_with = "deserialize_description_list")]
     pub mappings: Vec<(String, Vec<DescPattern>)>,
+    #[serde(default = "default_imbalance_account")]
+    pub default_account: String,
 }
 
 impl Config {
@@ -117,10 +124,10 @@ impl Config {
             }
         }
         warn!(
-            "No mapping found for description '{}', falling back to 'Imbalance-EUR'",
-            description
+            "No mapping found for description '{}', falling back to '{}'",
+            description, self.default_account
         );
-        "Imbalance-EUR"
+        &self.default_account
     }
 
     pub fn get_format(&self, name: &str) -> Result<&Format> {
@@ -152,10 +159,32 @@ pub struct Format {
         deserialize_with = "deserialize_header_vec"
     )]
     amount: Vec<String>,
+    #[serde(
+        default = "default_format_debit_credit",
+        deserialize_with = "deserialize_header_vec"
+    )]
+    debit_credit: Vec<String>,
+    #[serde(default = "default_format_credit_values")]
+    credit_values: Vec<String>,
+    #[serde(default)]
+    encoding: Option<String>,
 }
 
 fn default_format_amount() -> Vec<String> {
     vec![String::from("amount")]
+}
+
+fn default_format_debit_credit() -> Vec<String> {
+    vec![String::from("debit_credit")]
+}
+
+fn default_format_credit_values() -> Vec<String> {
+    vec![String::from("K")]
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Options {
+    pub dedup: bool,
 }
 
 #[derive(Debug)]
@@ -213,9 +242,18 @@ impl Transaction {
         let mut increase = 0.0;
         let mut decrease = 0.0;
 
-        match data.get("debit_credit") {
-            Some(&value) => {
-                if value == "K" {
+        let dc_value = format
+            .debit_credit
+            .iter()
+            .find_map(|k| data.get(k.as_str()).copied());
+
+        match dc_value {
+            Some(value) => {
+                if format
+                    .credit_values
+                    .iter()
+                    .any(|cv| cv.eq_ignore_ascii_case(value.trim()))
+                {
                     increase = amount;
                 } else {
                     decrease = amount.abs();
@@ -450,7 +488,7 @@ fn get_qif_trans_from_string_with_delimiter(
         .iter()
         .filter_map(|c| headers.iter().position(|h| h == c))
         .collect();
-    let debit_credit_idx = headers.iter().position(|h| h == "debit_credit");
+    let debit_credit_idx = find_first_header(&format.debit_credit);
 
     if date_idx.is_none() || amount_idx.is_none() || desc_indices.is_empty() {
         trace!(
@@ -498,7 +536,11 @@ fn get_qif_trans_from_string_with_delimiter(
 
         match debit_credit_idx.and_then(|i| record.get(i)) {
             Some(value) => {
-                if value == "K" {
+                if format
+                    .credit_values
+                    .iter()
+                    .any(|cv| cv.eq_ignore_ascii_case(value.trim()))
+                {
                     increase = amount;
                 } else {
                     decrease = amount.abs();
@@ -553,12 +595,33 @@ fn get_qif_trans_from_string_with_delimiter(
     Some(data.into_iter().map(|t| QifTransaction::from(&t)).collect())
 }
 
+fn decode_bytes(bytes: &[u8], encoding_label: Option<&str>) -> Result<String> {
+    let decoded = match encoding_label {
+        Some(label) => {
+            let encoding = Encoding::for_label(label.as_bytes())
+                .with_context(|| format!("Unsupported encoding '{label}'"))?;
+            let (cow, _, had_errors) = encoding.decode(bytes);
+            if had_errors {
+                warn!("Encountered malformed byte sequences while decoding as '{label}'");
+            }
+            cow.into_owned()
+        }
+        None => String::from_utf8(bytes.to_vec())
+            .context("Failed to decode file as UTF-8 (configure 'encoding' in format if needed)")?,
+    };
+    Ok(decoded
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&decoded)
+        .to_string())
+}
+
 fn get_qif_trans_from_string(
     context: &str,
     config: &Config,
     format: &Format,
     account_from: &str,
 ) -> Result<Vec<QifTransaction>> {
+    let context = context.strip_prefix('\u{feff}').unwrap_or(context);
     if format.delimiter.is_empty() {
         bail!("Format '{}' has no delimiters configured.", format.name);
     }
@@ -627,9 +690,10 @@ fn get_qif_trans(
             .into_iter()
             .map(|p| {
                 trace!("Reading {}", p.display());
-                let content = fs::read_to_string(&p).with_context(|| {
+                let bytes = fs::read(&p).with_context(|| {
                     format!("file or folder \"{}\" does not exist", p.display())
                 })?;
+                let content = decode_bytes(&bytes, format.encoding.as_deref())?;
 
                 let trans = get_qif_trans_from_string(&content, config, format, account_from)?;
                 debug!(
@@ -653,7 +717,28 @@ fn qif_trans_to_string(trans: &[QifTransaction], qif_account_key: &str) -> Strin
     format!("!Account\nN{qif_account_key}\n^\n{trans}")
 }
 
+pub fn dedup_transactions(trans: Vec<QifTransaction>) -> Vec<QifTransaction> {
+    let mut seen = HashSet::new();
+    trans
+        .into_iter()
+        .filter(|t| {
+            let amount_key = format!("{:.2}", if t.amount == 0.0 { 0.0 } else { t.amount });
+            seen.insert((t.date.clone(), amount_key, t.description.clone()))
+        })
+        .collect()
+}
+
 pub fn csv2qif(input: &Input, config: &Config, format: &str, account_key: &str) -> Result<String> {
+    csv2qif_with_options(input, config, format, account_key, Options::default())
+}
+
+pub fn csv2qif_with_options(
+    input: &Input,
+    config: &Config,
+    format: &str,
+    account_key: &str,
+    options: Options,
+) -> Result<String> {
     let qif_account_key = match config.qif_aliases.get(account_key) {
         Some(k) => k,
         None => bail!("Missing QIF alias mapping for account key: '{account_key}'"),
@@ -662,7 +747,27 @@ pub fn csv2qif(input: &Input, config: &Config, format: &str, account_key: &str) 
 
     info!("Using '{qif_account_key}' and {format:?} to process {input:?}");
 
-    let qif_trans = get_qif_trans(input, config, format, qif_account_key)?;
+    let mut qif_trans = get_qif_trans(input, config, format, qif_account_key)?;
+    let parsed_count = qif_trans.len();
+
+    if options.dedup {
+        qif_trans = dedup_transactions(qif_trans);
+        let removed = parsed_count - qif_trans.len();
+        if removed > 0 {
+            info!("Removed {removed} duplicate transaction(s)");
+        }
+    }
+
+    let unmapped = qif_trans
+        .iter()
+        .filter(|t| t.account == config.default_account)
+        .count();
+    info!(
+        "Processed {} transaction(s) ({} unmapped -> '{}')",
+        qif_trans.len(),
+        unmapped,
+        config.default_account
+    );
 
     Ok(qif_trans_to_string(&qif_trans, qif_account_key))
 }
@@ -895,6 +1000,122 @@ mod tests {
             let qif =
                 csv2qif(&Input::String(csv.to_string()), &config, "TestBank", "test").unwrap();
             assert!(qif.contains("\nT1234567.89\n"));
+        }
+    }
+
+    mod config_and_features {
+        use crate::{csv2qif, csv2qif_with_options, decode_bytes, Config, Input, Options};
+
+        #[test]
+        fn default_account_fallback_and_custom() {
+            // Current default behavior: omits default_account -> "Imbalance-EUR"
+            let default_cfg: Config = serde_json::from_str(
+                r#"{
+                    "formats": [{"name": "B", "delimiter": [";"], "description": ["details"], "date": ["date"]}],
+                    "qif_aliases": {"a": "Assets:A"},
+                    "skip_descriptions": [],
+                    "mappings": []
+                }"#,
+            )
+            .unwrap();
+            assert_eq!(default_cfg.get_account("Unknown"), "Imbalance-EUR");
+
+            // New behavior: custom default_account
+            let custom_cfg: Config = serde_json::from_str(
+                r#"{
+                    "formats": [{"name": "B", "delimiter": [";"], "description": ["details"], "date": ["date"]}],
+                    "qif_aliases": {"a": "Assets:A"},
+                    "skip_descriptions": [],
+                    "mappings": [],
+                    "default_account": "Imbalance-USD"
+                }"#,
+            )
+            .unwrap();
+            assert_eq!(custom_cfg.get_account("Unknown"), "Imbalance-USD");
+        }
+
+        #[test]
+        fn debit_credit_default_and_custom() {
+            // Current default behavior: column "Debit/Credit", credit = "K"
+            let default_cfg: Config = serde_json::from_str(
+                r#"{
+                    "formats": [{"name": "B", "delimiter": [";"], "description": ["details"], "date": ["date"]}],
+                    "qif_aliases": {"a": "Assets:A"},
+                    "skip_descriptions": [],
+                    "mappings": []
+                }"#,
+            )
+            .unwrap();
+            let csv =
+                "Date;Details;Amount;Debit/Credit\n01.01.2026;Pay;10,00;K\n02.01.2026;Buy;5,00;D\n";
+            let qif = csv2qif(&Input::String(csv.to_string()), &default_cfg, "B", "a").unwrap();
+            assert!(qif.contains("\nT10.00\n"));
+            assert!(qif.contains("\nT-5.00\n"));
+
+            // New behavior: custom debit_credit column and credit_values
+            let custom_cfg: Config = serde_json::from_str(
+                r#"{
+                    "formats": [{
+                        "name": "B",
+                        "delimiter": [";"],
+                        "description": ["details"],
+                        "date": ["date"],
+                        "debit_credit": ["Direction"],
+                        "credit_values": ["CR", "C"]
+                    }],
+                    "qif_aliases": {"a": "Assets:A"},
+                    "skip_descriptions": [],
+                    "mappings": []
+                }"#,
+            )
+            .unwrap();
+            let csv2 =
+                "Date;Details;Amount;Direction\n01.01.2026;Pay;10,00;CR\n02.01.2026;Buy;5,00;DR\n";
+            let qif2 = csv2qif(&Input::String(csv2.to_string()), &custom_cfg, "B", "a").unwrap();
+            assert!(qif2.contains("\nT10.00\n"));
+            assert!(qif2.contains("\nT-5.00\n"));
+        }
+
+        #[test]
+        fn encoding_utf8_bom_and_windows_1252() {
+            // UTF-8 with BOM (default encoding = None)
+            let utf8_bom = b"\xEF\xBB\xBFDate;Details;Amount\n01.01.2026;B\xC3\xA4ckerei;4,50\n";
+            let decoded = decode_bytes(utf8_bom, None).unwrap();
+            assert!(decoded.starts_with("Date;"));
+            assert!(decoded.contains("Bäckerei"));
+
+            // Windows-1252 (0xE4 = 'ä', 0xFC = 'ü')
+            let win1252 = b"Date;Details;Amount\n01.01.2026;B\xE4ckerei M\xFCller;4,50\n";
+            assert!(decode_bytes(win1252, None).is_err());
+            let decoded_win = decode_bytes(win1252, Some("windows-1252")).unwrap();
+            assert!(decoded_win.contains("Bäckerei Müller"));
+
+            // Unknown encoding returns error
+            assert!(decode_bytes(b"abc", Some("not-a-real-encoding")).is_err());
+        }
+
+        #[test]
+        fn dedup_off_by_default_and_on_when_enabled() {
+            let cfg: Config = serde_json::from_str(
+                r#"{
+                    "formats": [{"name": "B", "delimiter": [";"], "description": ["details"], "date": ["date"]}],
+                    "qif_aliases": {"a": "Assets:A"},
+                    "skip_descriptions": [],
+                    "mappings": []
+                }"#,
+            )
+            .unwrap();
+            let csv = "Date;Details;Amount\n01.01.2026;Coffee;3,50\n01.01.2026;Coffee;3,50\n02.01.2026;Coffee;3,50\n";
+            let input = Input::String(csv.to_string());
+
+            // Default (dedup = false) preserves duplicates
+            let with_dups = csv2qif(&input, &cfg, "B", "a").unwrap();
+            assert_eq!(with_dups.matches("!Type:Bank").count(), 3);
+
+            // With dedup = true removes exact duplicates
+            let deduped =
+                csv2qif_with_options(&input, &cfg, "B", "a", Options { dedup: true }).unwrap();
+            assert_eq!(deduped.matches("!Type:Bank").count(), 2);
         }
     }
 }
