@@ -27,3 +27,7 @@ rust-project.json
 
 
 # End of https://www.toptal.com/developers/gitignore/api/rust-analyzer
+
+### Private test data & outputs ###
+tests/private/
+*.qif
